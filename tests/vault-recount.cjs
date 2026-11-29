@@ -135,6 +135,24 @@ test('a partially written backup is recovered from its staged complete copy', as
   assert.equal(manager.data.dayCounts['2026-05-01'],78);
 });
 
+test('textcopy markers do not contribute words, characters, or sync transitions', async () => {
+  const {manager} = setup();
+  const marker = '<!-- textcopy:b38ae05ceb29545ca647e01546d7c9a0d10a9b16a1bdae3740f861ab69bc479b -->';
+  assert.equal(manager.getWordCount(manager.stripIgnoredNoteText(marker)),0);
+  assert.equal(manager.getWordCount(manager.stripIgnoredNoteText('hello '+marker+' world')),2);
+  manager.plugin.settings.statisticsWord = false;
+  assert.equal(manager.getWordCount(manager.stripIgnoredNoteText('\\'+marker)),0);
+  assert.equal(manager.getWordCount(manager.stripIgnoredNoteText('hello'+marker)),5);
+  manager.plugin.settings.statisticsWord = true;
+  manager.data.offlineLedger = {schema:1,base:{},manual:{},snapshots:{},observations:[],mobile:{}};
+  const ledger = manager.ledger();
+  ledger.observe('note.md','hello world',Date.now(),'baseline');
+  ledger.observe('note.md','hello'+marker+' world',Date.now(),'desktop-observed');
+  assert.equal(manager.data.offlineLedger.observations.length,0);
+  ledger.observe('note.md','hello world again',Date.now(),'desktop-observed');
+  assert.equal(manager.data.offlineLedger.observations[0].after-manager.data.offlineLedger.observations[0].before,1);
+});
+
 test('baseline, external edits and imports, exclusions, and repeated scans', async () => {
   const { manager, notes, saves } = setup();
   manager.data.dayCounts['2026-11-22'] = 120;

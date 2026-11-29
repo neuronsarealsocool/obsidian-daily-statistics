@@ -106,7 +106,7 @@ export class DailyStatisticsDataManager {
     await this.historyWrites;
   }
   private ledger() {return new StatisticsLedger(this.data.offlineLedger!, text => {
-    const clean = this.stripFrontmatter(this.plugin.stripDailyTotalWordCountText(text));
+    const clean = this.stripIgnoredNoteText(this.plugin.stripDailyTotalWordCountText(text));
     return {hash: fingerprint(clean), count: this.getWordCount(clean)};
   });}
   filePath = "";
@@ -341,11 +341,11 @@ export class DailyStatisticsDataManager {
     return text.length;
   }
 
-  private stripFrontmatter(text: string): string {
+  private stripIgnoredNoteText(text: string): string {
     return text.replace(
       /^(?:\uFEFF)?---[ \t]*\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/,
       ""
-    );
+    ).replace(/\\?<!--[ \t]*textcopy\s*:\s*[a-f0-9]+\s*-->/gi, "");
   }
 
   /**
@@ -387,7 +387,7 @@ export class DailyStatisticsDataManager {
       contents = await this.app.vault.read(tempFile);
     }
     this.ensureCountingDate();
-    const countableContents = this.stripFrontmatter(
+    const countableContents = this.stripIgnoredNoteText(
       this.plugin.stripDailyTotalWordCountText(contents)
     );
     const curr = this.getWordCount(countableContents);
@@ -432,7 +432,7 @@ export class DailyStatisticsDataManager {
       const ledger = this.ledger();
       for (const record of records) if (this.plugin.shouldCountFile(record.path) && !ledger.state.snapshots[record.path]) {
         const text = record.kind === 'edit' ? record.previousContent! : record.content;
-        const clean = this.stripFrontmatter(this.plugin.stripDailyTotalWordCountText(text));
+        const clean = this.stripIgnoredNoteText(this.plugin.stripDailyTotalWordCountText(text));
         ledger.state.snapshots[record.path] = {hash: fingerprint(clean), count: this.getWordCount(clean), time: 0};
       }
       ledger.import(records, path => this.plugin.shouldCountFile(path));
@@ -464,7 +464,7 @@ export class DailyStatisticsDataManager {
       const snapshot = previous ? { ...previous } : undefined;
       try {
         const text = await this.app.vault.read(file);
-        const count = this.getWordCount(this.stripFrontmatter(
+        const count = this.getWordCount(this.stripIgnoredNoteText(
           this.plugin.stripDailyTotalWordCountText(text)
         ));
         counts.set(file.path, { count, previous: snapshot });
