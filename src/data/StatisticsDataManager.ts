@@ -193,6 +193,8 @@ export class DailyStatisticsDataManager {
       if (older) this.legacyCounts = {};
       this.data.offlineLedger = StatisticsLedger.create(this.data.dayCounts);
     }
+    // Change future typing behavior without reinterpreting historical events.
+    this.data.offlineLedger.additionsFrom ??= Date.now();
     this.mobileReader = new MobileJournalReader(this.app.vault.adapter);
     this.today = this.data.countingDate || this.data.vaultRecountDate ||
       dayjs().format("YYYY-MM-DD");

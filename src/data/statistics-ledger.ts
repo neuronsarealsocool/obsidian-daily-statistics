@@ -1,7 +1,7 @@
 import {type MobileRecord, mobileTime} from './mobile-journal';
 export interface CountSnapshot { hash: string; count: number; time: number; }
 export interface CountTransition {id: string; path: string; from: string; to: string; before: number; after: number; start: number; time: number; day: string; basis: string;}
-export interface LedgerState {schema: 1; base: Record<string, number>; manual: Record<string, number>; snapshots: Record<string, CountSnapshot>; observations: CountTransition[]; mobile: Record<string, CountTransition>;}
+export interface LedgerState {schema: 1; additionsFrom?: number; base: Record<string, number>; manual: Record<string, number>; snapshots: Record<string, CountSnapshot>; observations: CountTransition[]; mobile: Record<string, CountTransition>;}
 // A stable content fingerprint for matching observed transitions, never a security boundary.
 export function fingerprint(text: string): string {
   let a = 2166136261, b = 2246822507;
@@ -43,8 +43,13 @@ export class StatisticsLedger {
     }
   }
   totals(): Record<string, number> {
-    const contributions = new Map<string, number>(), mobile = Object.values(this.state.mobile);
-    const add = (t: CountTransition, delta: number) => {const key = t.day + '\u0000' + t.path; contributions.set(key, (contributions.get(key) ?? 0) + delta);};
+    const contributions = new Map<string, number>(), additions = new Map<string, number>(), mobile = Object.values(this.state.mobile);
+    const add = (t: CountTransition, delta: number) => {
+      const key = t.day + '\u0000' + t.path;
+      const forward = this.state.additionsFrom !== undefined && t.time > this.state.additionsFrom;
+      const target = forward ? additions : contributions;
+      target.set(key, (target.get(key) ?? 0) + (forward ? Math.max(0, delta) : delta));
+    };
     for (const t of mobile) add(t, t.after - t.before);
     for (const t of this.state.observations) {
       // Replace even a partially delivered phone chain's overlapping desktop estimate.
@@ -63,6 +68,7 @@ export class StatisticsLedger {
     }
     const result = {...this.state.base};
     for (const [key, delta] of contributions) {const day = key.split('\u0000')[0]; result[day] = (result[day] ?? 0) + Math.max(0, delta);}
+    for (const [key, delta] of additions) {const day = key.split('\u0000')[0]; result[day] = (result[day] ?? 0) + delta;}
     for (const [day, value] of Object.entries(this.state.manual)) result[day] = (result[day] ?? 0) + value;
     return result;
   }

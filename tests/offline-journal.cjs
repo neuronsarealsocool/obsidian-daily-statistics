@@ -4,6 +4,37 @@ const {MobileJournalReader,parseMobileRecord}=load('mobile-journal');const {Stat
 const uuid=n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0');const device=uuid(999);
 function record(n,before,after,iso){const time=Date.parse(iso);return {schema:1,id:uuid(n),deviceId:device,path:'note.md',kind:'edit',previousContent:before,content:after,capturedAt:new Date(time+1000).toISOString(),modifiedAt:time,day:new Date(time+660*60000).toISOString().slice(0,10),offsetMinutes:660,basis:'file-mtime'};}
 const measure=text=>({hash:fingerprint(text),count:text.trim()?text.trim().split(/\s+/).length:0});
+test('new typing counts immediately despite older deletion debt, without changing historical totals',()=>{
+ const state=StatisticsLedger.create({'2026-11-20':42}),ledger=new StatisticsLedger(state,measure);
+ const start=Date.parse('2026-11-30T00:00Z');
+ ledger.observe('note.md','one two three four five',start,'baseline');
+ ledger.observe('note.md','one',start+1000,'desktop-observed');
+ const before=ledger.totals();
+ state.additionsFrom=start+2000;
+ assert.deepEqual(ledger.totals(),before);
+ ledger.observe('note.md','one two',start+3000,'desktop-observed');
+ const day=Object.keys(ledger.totals()).find(day=>day!=='2026-11-20');
+ assert.equal(ledger.totals()[day],1);
+ ledger.observe('note.md','one',start+4000,'desktop-observed');
+ assert.equal(ledger.totals()[day],1);
+ ledger.observe('note.md','one two three',start+5000,'desktop-observed');
+ assert.equal(ledger.totals()[day],3);
+ assert.equal(ledger.totals()['2026-11-20'],42);
+ const reopened=new StatisticsLedger(JSON.parse(JSON.stringify(state)),measure);
+ assert.deepEqual(reopened.totals(),ledger.totals());
+});
+
+test('future mobile and desktop copies of typing count only once',()=>{
+ const start=Date.parse('2026-11-30T00:00Z');
+ const state=StatisticsLedger.create({}),ledger=new StatisticsLedger(state,measure);
+ ledger.observe('note.md','one',start,'baseline');
+ state.additionsFrom=start+100;
+ ledger.observe('note.md','one two',start+2000,'desktop-observed');
+ ledger.import([record(99,'one','one two','2026-11-30T00:00:02Z')],()=>true);
+ assert.equal(ledger.totals()['2026-11-30'],1);
+ ledger.import([record(99,'one','one two','2026-11-30T00:00:02Z')],()=>true);
+ assert.equal(ledger.totals()['2026-11-30'],1);
+});
 test('recovering missing history preserves explicit zeroes and does not double ledger contributions',()=>{
  const ledger=new StatisticsLedger(StatisticsLedger.create({'2026-11-24':0}),measure);
  ledger.import([record(90,'one','one two','2026-11-25T00:00Z')],()=>true);
