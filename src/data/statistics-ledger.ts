@@ -1,7 +1,7 @@
 import {type MobileRecord, mobileTime} from './mobile-journal';
 export interface CountSnapshot { hash: string; count: number; time: number; }
 export interface CountTransition {id: string; path: string; from: string; to: string; before: number; after: number; start: number; time: number; day: string; basis: string;}
-export interface LedgerState {schema: 1; additionsFrom?: number; base: Record<string, number>; manual: Record<string, number>; snapshots: Record<string, CountSnapshot>; observations: CountTransition[]; mobile: Record<string, CountTransition>;}
+export interface LedgerState {schema: 1; additionsFrom?: number; syncFromDay?: string; base: Record<string, number>; manual: Record<string, number>; snapshots: Record<string, CountSnapshot>; observations: CountTransition[]; mobile: Record<string, CountTransition>;}
 // A stable content fingerprint for matching observed transitions, never a security boundary.
 export function fingerprint(text: string): string {
   let a = 2166136261, b = 2246822507;
@@ -13,7 +13,7 @@ export function localDay(time: number): string {
   return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
 }
 export class StatisticsLedger {
-  constructor(public state: LedgerState, private measure: (text: string) => {hash: string; count: number}) {}
+  constructor(public state: LedgerState, private measure: (text: string) => {hash: string; count: number; legacyHash?: string}) {}
   static create(base: Record<string, number>): LedgerState {return {schema: 1, base: {...base}, manual: {}, snapshots: {}, observations: [], mobile: {}};}
   restoreMissingDays(history: Record<string, number>): void {
     const totals = this.totals();
@@ -23,8 +23,25 @@ export class StatisticsLedger {
       }
     }
   }
+  private measureVersion(path: string, text: string) {
+    const value = this.measure(text);
+    if (!value.legacyHash) return value;
+    // Rebase only exact known versions that included a generated report.
+    // A new tokenizer must not itself look like an edit or rewrite old days.
+    const snapshot = this.state.snapshots[path];
+    if (snapshot?.hash === value.legacyHash) {
+      snapshot.hash = value.hash;
+      snapshot.count = value.count;
+    }
+    for (const t of [...this.state.observations, ...Object.values(this.state.mobile)]) {
+      if (t.path !== path || t.day < (this.state.syncFromDay ?? '')) continue;
+      if (t.from === value.legacyHash) { t.from = value.hash; t.before = value.count; }
+      if (t.to === value.legacyHash) { t.to = value.hash; t.after = value.count; }
+    }
+    return value;
+  }
   observe(path: string, text: string, time: number, basis: string, legacy?: number): void {
-    const current = this.measure(text), old = this.state.snapshots[path];
+    const current = this.measureVersion(path, text), old = this.state.snapshots[path];
     if (old?.hash === current.hash) return;
     if (old || legacy !== undefined) {
       const before = old?.count ?? legacy!;
@@ -32,18 +49,46 @@ export class StatisticsLedger {
         from: old?.hash ?? '', to: current.hash, before, after: current.count, start: old?.time ?? 0,
         time, day: localDay(time), basis});
     }
-    this.state.snapshots[path] = {...current, time};
+    this.state.snapshots[path] = {hash: current.hash, count: current.count, time};
   }
   import(records: MobileRecord[], include: (path: string) => boolean): void {
     for (const r of records) {
       if (r.kind !== 'edit' || !include(r.path)) continue;
-      const before = this.measure(r.previousContent!), after = this.measure(r.content);
+      if (this.state.mobile[r.id] && r.day < (this.state.syncFromDay ?? '')) continue;
+      const before = this.measureVersion(r.path, r.previousContent!), after = this.measureVersion(r.path, r.content);
       this.state.mobile[r.id] = {id: r.id, path: r.path, from: before.hash, to: after.hash,
         before: before.count, after: after.count, start: 0, time: mobileTime(r), day: r.day, basis: 'android-' + r.basis};
     }
   }
+  private unmatchedMobile() {
+    // A phone can sync one save covering many editor events. Match both ends
+    // of a continuous typing sequence and keep the finer desktop additions.
+    const byPath = new Map<string, CountTransition[]>();
+    for (const t of this.state.observations) {
+      if (t.day < (this.state.syncFromDay ?? '')) continue;
+      const events = byPath.get(t.path) ?? [];
+      events.push(t);
+      byPath.set(t.path, events);
+    }
+    return Object.values(this.state.mobile).filter(m => {
+      const events = byPath.get(m.path);
+      if (!events || m.basis !== 'android-file-mtime') return true;
+      for (let end = events.length - 1; end >= 0; end--) {
+        const last = events[end];
+        if (last.to !== m.to || Math.abs(last.time - m.time) > 5000) continue;
+        let hash = m.to;
+        for (let i = end; i >= 0; i--) {
+          const t = events[i];
+          if (t.day !== m.day || t.basis !== 'desktop-observed' || t.to !== hash) break;
+          hash = t.from;
+          if (hash === m.from || (!hash && !t.before && m.from === fingerprint(''))) return false;
+        }
+      }
+      return true;
+    });
+  }
   totals(): Record<string, number> {
-    const contributions = new Map<string, number>(), additions = new Map<string, number>(), mobile = Object.values(this.state.mobile);
+    const contributions = new Map<string, number>(), additions = new Map<string, number>(), mobile = this.unmatchedMobile();
     const add = (t: CountTransition, delta: number) => {
       const key = t.day + '\u0000' + t.path;
       const forward = this.state.additionsFrom !== undefined && t.time > this.state.additionsFrom;

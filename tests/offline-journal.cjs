@@ -35,6 +35,26 @@ test('future mobile and desktop copies of typing count only once',()=>{
  ledger.import([record(99,'one','one two','2026-11-30T00:00:02Z')],()=>true);
  assert.equal(ledger.totals()['2026-11-30'],1);
 });
+test('a synced save spanning many keystrokes is not a second copy of the writing',()=>{
+ const start=Date.parse('2026-12-14T00:00Z');
+ const state=StatisticsLedger.create({}),ledger=new StatisticsLedger(state,measure);
+ state.additionsFrom=start-1;
+ ledger.observe('note.md','one',start,'baseline');
+ for (const [seconds,text] of [[1,'one t'],[10,'one tw'],[23,'one two'],[40,'one two t'],[55,'one two three']]) {
+   ledger.observe('note.md',text,start+seconds*1000,'desktop-observed');
+ }
+ const a=record(101,'one','one two','2026-12-14T00:00:25Z');
+ const b=record(102,'one two','one two three','2026-12-14T00:00:56Z');
+ a.day=b.day=state.observations[0].day;
+ ledger.import([b,a,b],()=>true);
+ assert.equal(ledger.totals()[a.day],2);
+ const separate=record(103,'different','different words','2026-12-14T00:00:56Z');
+ separate.day=a.day;
+ ledger.import([separate],()=>true);
+ assert.equal(ledger.totals()[a.day],3);
+ state.syncFromDay='2026-12-15';
+ assert.equal(ledger.totals()[a.day],5);
+});
 test('recovering missing history preserves explicit zeroes and does not double ledger contributions',()=>{
  const ledger=new StatisticsLedger(StatisticsLedger.create({'2026-11-24':0}),measure);
  ledger.import([record(90,'one','one two','2026-11-25T00:00Z')],()=>true);

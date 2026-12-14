@@ -153,6 +153,52 @@ test('textcopy markers do not contribute words, characters, or sync transitions'
   assert.equal(manager.data.offlineLedger.observations[0].after-manager.data.offlineLedger.observations[0].before,1);
 });
 
+test('activity reports are excluded without dropping surrounding prose or unrelated tables', async () => {
+  const {manager} = setup();
+  const report = [
+    '| Note   | Edited Words | Last Modified Time | Focused |',
+    '| ------ | ------------ | ------------------ | ------- |',
+    '| [[Example\\|Example]] | 869 | 2026-12-13 22:15 | 41 min |',
+    '| [[Another]] | 263 | 2026-12-12 19:48 | 1 h 12 min |',
+  ].join('\r\n');
+  const other = report.replace('Focused', 'Notes');
+  assert.equal(manager.stripActivityTables(other), other);
+  const text = '---\r\ntitle: skip this\r\n---\r\nbefore\r\n'+report+'\r\nafter';
+  manager.plugin.loadData = async () => ({});
+  await manager.loadStatisticsData();
+  const ledger = manager.ledger();
+  const now = Date.now();
+  ledger.observe('daily.md',text,now,'desktop-observed',0);
+  assert.equal(ledger.state.snapshots['daily.md'].count,2);
+  ledger.observe('daily.md',text.replace('869','927'),now+1000,'desktop-observed');
+  assert.equal(ledger.state.observations.length,1);
+  ledger.observe('daily.md',text+' more',now+2000,'desktop-observed');
+  assert.equal(ledger.state.snapshots['daily.md'].count,3);
+});
+
+test('upgrading removes a previously counted report from today without changing previous days', async () => {
+  const {manager} = setup();
+  manager.plugin.loadData = async () => ({});
+  await manager.loadStatisticsData();
+  const report = '| Note | Edited Words | Last Modified Time | Focused |\n| --- | --- | --- | --- |\n| [[Note]] | 15 | 2026-11-22 09:00 | 3 min |';
+  const strip = manager.stripActivityTables;
+  manager.stripActivityTables = text => text;
+  const ledger = manager.ledger();
+  const now = Date.now();
+  ledger.state.syncFromDay = new Date(now).toLocaleDateString('sv-SE');
+  ledger.observe('daily.md',report,now-86400000,'file-mtime-estimate',0);
+  ledger.observe('daily.md','',now+1000,'desktop-observed');
+  ledger.observe('daily.md',report,now+2000,'file-mtime-estimate');
+  const [past,,today] = ledger.state.observations;
+  const old = ledger.totals();
+  assert.ok(old[today.day] > 0);
+  manager.stripActivityTables = strip;
+  ledger.observe('daily.md',report,now+3000,'file-mtime-estimate');
+  assert.equal(ledger.totals()[past.day],old[past.day]);
+  assert.equal(ledger.totals()[today.day],0);
+  assert.equal(ledger.state.observations.length,3);
+});
+
 test('baseline, external edits and imports, exclusions, and repeated scans', async () => {
   const { manager, notes, saves } = setup();
   manager.data.dayCounts['2026-11-22'] = 120;

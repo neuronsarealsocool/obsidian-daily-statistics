@@ -106,8 +106,10 @@ export class DailyStatisticsDataManager {
     await this.historyWrites;
   }
   private ledger() {return new StatisticsLedger(this.data.offlineLedger!, text => {
-    const clean = this.stripIgnoredNoteText(this.plugin.stripDailyTotalWordCountText(text));
-    return {hash: fingerprint(clean), count: this.getWordCount(clean)};
+    const original = this.stripIgnoredNoteText(this.plugin.stripDailyTotalWordCountText(text));
+    const clean = this.stripActivityTables(original);
+    return {hash: fingerprint(clean), count: this.getWordCount(clean),
+      legacyHash: clean === original ? undefined : fingerprint(original)};
   });}
   filePath = "";
   file!: TFile | null;
@@ -195,6 +197,10 @@ export class DailyStatisticsDataManager {
     }
     // Change future typing behavior without reinterpreting historical events.
     this.data.offlineLedger.additionsFrom ??= Date.now();
+    const today = dayjs().format("YYYY-MM-DD");
+    // Do not recalculate closed days or invalidate a manual correction made today.
+    this.data.offlineLedger.syncFromDay ??= today in this.data.offlineLedger.manual
+      ? dayjs().add(1, 'day').format("YYYY-MM-DD") : today;
     this.mobileReader = new MobileJournalReader(this.app.vault.adapter);
     this.today = this.data.countingDate || this.data.vaultRecountDate ||
       dayjs().format("YYYY-MM-DD");
@@ -350,6 +356,15 @@ export class DailyStatisticsDataManager {
     ).replace(/\\?<!--[ \t]*textcopy\s*:\s*[a-f0-9]+\s*-->/gi, "");
   }
 
+  private stripActivityTables(text: string): string {
+    if (!text.includes('Edited Words')) return text;
+    // Only the generated four-column report, not prose or unrelated Markdown tables.
+    return text.replace(
+      /^[ \t]*\|[ \t]*Note[ \t]*\|[ \t]*Edited Words[ \t]*\|[ \t]*Last Modified Time[ \t]*\|[ \t]*Focused[ \t]*\|[ \t]*\r?\n[ \t]*\|(?:[ \t]*:?-{3,}:?[ \t]*\|){4}[ \t]*(?:\r?\n[ \t]*\|[^\r\n]*\|[ \t]*$)*/gm,
+      ""
+    );
+  }
+
   /**
    * 统计单词数
    * @param text
@@ -392,7 +407,7 @@ export class DailyStatisticsDataManager {
     const countableContents = this.stripIgnoredNoteText(
       this.plugin.stripDailyTotalWordCountText(contents)
     );
-    const curr = this.getWordCount(countableContents);
+    const curr = this.getWordCount(this.stripActivityTables(countableContents));
     if (this.data.offlineLedger) {
       this.ledger().observe(filepath, contents, Date.now(), 'desktop-observed', this.legacyCounts[filepath] ?? (this.ledgerReady ? 0 : undefined));
       this.data.todayWordCount[filepath] = {initial: curr, current: curr};
@@ -434,7 +449,7 @@ export class DailyStatisticsDataManager {
       const ledger = this.ledger();
       for (const record of records) if (this.plugin.shouldCountFile(record.path) && !ledger.state.snapshots[record.path]) {
         const text = record.kind === 'edit' ? record.previousContent! : record.content;
-        const clean = this.stripIgnoredNoteText(this.plugin.stripDailyTotalWordCountText(text));
+        const clean = this.stripActivityTables(this.stripIgnoredNoteText(this.plugin.stripDailyTotalWordCountText(text)));
         ledger.state.snapshots[record.path] = {hash: fingerprint(clean), count: this.getWordCount(clean), time: 0};
       }
       ledger.import(records, path => this.plugin.shouldCountFile(path));
@@ -466,9 +481,9 @@ export class DailyStatisticsDataManager {
       const snapshot = previous ? { ...previous } : undefined;
       try {
         const text = await this.app.vault.read(file);
-        const count = this.getWordCount(this.stripIgnoredNoteText(
+        const count = this.getWordCount(this.stripActivityTables(this.stripIgnoredNoteText(
           this.plugin.stripDailyTotalWordCountText(text)
-        ));
+        )));
         counts.set(file.path, { count, previous: snapshot });
       } catch (error) {
         readFailed = true;
