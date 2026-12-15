@@ -1,7 +1,18 @@
 import {type MobileRecord, mobileTime} from './mobile-journal';
 export interface CountSnapshot { hash: string; count: number; time: number; }
 export interface CountTransition {id: string; path: string; from: string; to: string; before: number; after: number; start: number; time: number; day: string; basis: string;}
-export interface LedgerState {schema: 1; additionsFrom?: number; syncFromDay?: string; base: Record<string, number>; manual: Record<string, number>; snapshots: Record<string, CountSnapshot>; observations: CountTransition[]; mobile: Record<string, CountTransition>;}
+export interface LedgerState {
+  schema: 1;
+  additionsFrom?: number;
+  syncFromDay?: string;
+  netFrom?: number;
+  base: Record<string, number>;
+  manual: Record<string, number>;
+  manualAt?: Record<string, number>;
+  snapshots: Record<string, CountSnapshot>;
+  observations: CountTransition[];
+  mobile: Record<string, CountTransition>;
+}
 // A stable content fingerprint for matching observed transitions, never a security boundary.
 export function fingerprint(text: string): string {
   let a = 2166136261, b = 2246822507;
@@ -64,6 +75,7 @@ export class StatisticsLedger {
     // A phone can sync one save covering many editor events. Match both ends
     // of a continuous typing sequence and keep the finer desktop additions.
     const byPath = new Map<string, CountTransition[]>();
+    const netDay = this.state.netFrom === undefined ? undefined : localDay(this.state.netFrom);
     for (const t of this.state.observations) {
       if (t.day < (this.state.syncFromDay ?? '')) continue;
       const events = byPath.get(t.path) ?? [];
@@ -75,7 +87,11 @@ export class StatisticsLedger {
       if (!events || m.basis !== 'android-file-mtime') return true;
       for (let end = events.length - 1; end >= 0; end--) {
         const last = events[end];
-        if (last.to !== m.to || Math.abs(last.time - m.time) > 5000) continue;
+        // Phone file times can lag the editor by more than one scan. Only
+        // allow that lag for exact content chains, starting on the upgrade day.
+        const lag = m.time - last.time;
+        const maxLag = netDay && m.day >= netDay ? 60_000 : 5000;
+        if (last.to !== m.to || lag < -5000 || lag > maxLag) continue;
         let hash = m.to;
         for (let i = end; i >= 0; i--) {
           const t = events[i];
@@ -87,10 +103,20 @@ export class StatisticsLedger {
       return true;
     });
   }
-  totals(): Record<string, number> {
+  setDayCount(day: string, value: number) {
+    const unadjusted = this.totals(day)[day] ?? 0;
+    this.state.manual[day] = value - unadjusted;
+    (this.state.manualAt ??= {})[day] = Date.now();
+  }
+  totals(ignoreManualDay?: string): Record<string, number> {
     const contributions = new Map<string, number>(), additions = new Map<string, number>(), mobile = this.unmatchedMobile();
+    const changes: {day: string; time: number; key?: string; delta: number}[] = [];
     const add = (t: CountTransition, delta: number) => {
       const key = t.day + '\u0000' + t.path;
+      if (this.state.netFrom !== undefined && t.time >= this.state.netFrom) {
+        changes.push({day: t.day, time: t.time, key, delta});
+        return;
+      }
       const forward = this.state.additionsFrom !== undefined && t.time > this.state.additionsFrom;
       const target = forward ? additions : contributions;
       target.set(key, (target.get(key) ?? 0) + (forward ? Math.max(0, delta) : delta));
@@ -114,7 +140,24 @@ export class StatisticsLedger {
     const result = {...this.state.base};
     for (const [key, delta] of contributions) {const day = key.split('\u0000')[0]; result[day] = (result[day] ?? 0) + Math.max(0, delta);}
     for (const [key, delta] of additions) {const day = key.split('\u0000')[0]; result[day] = (result[day] ?? 0) + delta;}
-    for (const [day, value] of Object.entries(this.state.manual)) result[day] = (result[day] ?? 0) + value;
+    for (const [day, delta] of Object.entries(this.state.manual)) {
+      if (day === ignoreManualDay) continue;
+      const time = this.state.manualAt?.[day];
+      if (time === undefined) result[day] = (result[day] ?? 0) + delta;
+      else changes.push({day, time, delta});
+    }
+    // Mobile edits can arrive out of order. Debit only what this note earned
+    // today, and never leave a negative balance after a deletion or reset.
+    for (const change of changes.sort((a, b) => a.time - b.time)) {
+      const {day, key} = change;
+      let delta = change.delta;
+      if (key !== undefined) {
+        const balance = additions.get(key) ?? 0;
+        delta = Math.max(-balance, delta);
+        additions.set(key, balance + delta);
+      }
+      result[day] = Math.max(0, (result[day] ?? 0) + delta);
+    }
     return result;
   }
 }

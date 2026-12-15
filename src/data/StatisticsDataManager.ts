@@ -197,6 +197,7 @@ export class DailyStatisticsDataManager {
     }
     // Change future typing behavior without reinterpreting historical events.
     this.data.offlineLedger.additionsFrom ??= Date.now();
+    this.data.offlineLedger.netFrom ??= Date.now();
     const today = dayjs().format("YYYY-MM-DD");
     // Do not recalculate closed days or invalidate a manual correction made today.
     this.data.offlineLedger.syncFromDay ??= today in this.data.offlineLedger.manual
@@ -556,10 +557,7 @@ export class DailyStatisticsDataManager {
   }
   setDayCount(day: string, value: number) {
     if (!this.data.offlineLedger) {this.data.dayCounts[day] = value; return;}
-    const state = this.data.offlineLedger;
-    const old = state.manual[day] ?? 0;
-    const actual = this.ledger().totals()[day] ?? 0;
-    state.manual[day] = old + value - actual;
+    this.ledger().setDayCount(day, value);
     this.updateCounts(false);
   }
   renameTrackedPath(oldPath: string, newPath: string) {

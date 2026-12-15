@@ -4,7 +4,7 @@ const {MobileJournalReader,parseMobileRecord}=load('mobile-journal');const {Stat
 const uuid=n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0');const device=uuid(999);
 function record(n,before,after,iso){const time=Date.parse(iso);return {schema:1,id:uuid(n),deviceId:device,path:'note.md',kind:'edit',previousContent:before,content:after,capturedAt:new Date(time+1000).toISOString(),modifiedAt:time,day:new Date(time+660*60000).toISOString().slice(0,10),offsetMinutes:660,basis:'file-mtime'};}
 const measure=text=>({hash:fingerprint(text),count:text.trim()?text.trim().split(/\s+/).length:0});
-test('new typing counts immediately despite older deletion debt, without changing historical totals',()=>{
+test('historical additions-only days retain their original totals',()=>{
  const state=StatisticsLedger.create({'2026-11-20':42}),ledger=new StatisticsLedger(state,measure);
  const start=Date.parse('2026-11-30T00:00Z');
  ledger.observe('note.md','one two three four five',start,'baseline');
@@ -22,6 +22,92 @@ test('new typing counts immediately despite older deletion debt, without changin
  assert.equal(ledger.totals()['2026-11-20'],42);
  const reopened=new StatisticsLedger(JSON.parse(JSON.stringify(state)),measure);
  assert.deepEqual(reopened.totals(),ledger.totals());
+});
+
+test('deletions subtract only this note\'s writing today and never delay new typing',()=>{
+ const state=StatisticsLedger.create({}),ledger=new StatisticsLedger(state,measure);
+ const start=new Date(2026,11,15,10).getTime();
+ state.netFrom=start;
+ ledger.observe('note.md','old words',start-1000,'baseline');
+ ledger.observe('other.md','another note',start,'desktop-observed',0);
+ const count=()=>ledger.totals()['2026-12-15'];
+ ledger.observe('note.md','old words new text',start+1000,'desktop-observed');
+ assert.equal(count(),4);
+ ledger.observe('note.md','old words new',start+2000,'desktop-observed');
+ assert.equal(count(),3);
+ ledger.observe('note.md','',start+3000,'desktop-observed');
+ assert.equal(count(),2);
+ ledger.observe('note.md','fresh',start+4000,'desktop-observed');
+ assert.equal(count(),3);
+ ledger.observe('note.md','',start+86400000,'desktop-observed');
+ assert.equal(ledger.totals()['2026-12-16'],0);
+ assert.equal(count(),3);
+});
+
+test('upgrade preserves a manual correction and lets new deletions reduce existing credit',()=>{
+ const state=StatisticsLedger.create({}),ledger=new StatisticsLedger(state,measure);
+ const day='2026-12-15', start=new Date(2026,11,15,10).getTime();
+ state.additionsFrom=start-1000;
+ ledger.observe('note.md','one two three four',start,'desktop-observed',0);
+ ledger.observe('note.md','one two three',start+1000,'desktop-observed');
+ state.manual[day]=-3;
+ const before=ledger.totals();
+ state.netFrom=start+2000;
+ assert.deepEqual(ledger.totals(),before);
+ assert.equal(ledger.totals()[day],1);
+ ledger.observe('note.md','one',start+3000,'desktop-observed');
+ assert.equal(ledger.totals()[day],0);
+ ledger.observe('note.md','one two',start+4000,'desktop-observed');
+ const reopened=new StatisticsLedger(JSON.parse(JSON.stringify(state)),measure);
+ assert.equal(reopened.totals()[day],1);
+});
+
+test('a reset takes effect at the time of the correction, not before earlier edits',()=>{
+ const state=StatisticsLedger.create({}),ledger=new StatisticsLedger(state,measure);
+ const start=Date.now()-1000;
+ state.netFrom=start;
+ ledger.observe('note.md','one two three',start,'desktop-observed',0);
+ const day=state.observations[0].day;
+ ledger.setDayCount(day,0);
+ assert.equal(ledger.totals()[day],0);
+ const time=state.manualAt[day];
+ ledger.observe('note.md','one',time+1,'desktop-observed');
+ assert.equal(ledger.totals()[day],0);
+ ledger.observe('note.md','one two',time+2,'desktop-observed');
+ assert.equal(ledger.totals()[day],1);
+});
+
+test('late phone deletions are applied in edit order and their desktop copy is not deducted twice',()=>{
+ const state=StatisticsLedger.create({}),ledger=new StatisticsLedger(state,measure);
+ state.netFrom=Date.parse('2026-12-15T00:00Z');
+ const a=record(110,'old','old new text','2026-12-15T00:01Z');
+ const b=record(111,'old new text','old new','2026-12-15T00:02Z');
+ ledger.import([b],()=>true);
+ assert.equal(ledger.totals()[a.day],0);
+ ledger.import([a,b],()=>true);
+ assert.equal(ledger.totals()[a.day],1);
+ ledger.observe('note.md',b.previousContent,b.modifiedAt-2000,'baseline');
+ ledger.observe('note.md',b.content,b.modifiedAt,'file-mtime-estimate');
+ assert.equal(ledger.totals()[a.day],1);
+});
+
+test('phone echoes arriving after a scan do not add or deduct words twice',()=>{
+ const state=StatisticsLedger.create({}),ledger=new StatisticsLedger(state,measure);
+ const start=Date.parse('2026-12-15T00:00Z');
+ state.netFrom=start;
+ ledger.observe('note.md','one',start,'baseline');
+ ledger.observe('note.md','one two three',start+1000,'desktop-observed');
+ ledger.observe('note.md','one two three.',start+2000,'desktop-observed');
+ const day=state.observations[0].day;
+ const add=record(112,'one','one two three.','2026-12-15T00:00:08Z');
+ add.day=day;
+ ledger.import([add],()=>true);
+ assert.equal(ledger.totals()[day],2);
+ ledger.observe('note.md','one two',start+12000,'desktop-observed');
+ const remove=record(113,'one two three.','one two','2026-12-15T00:00:28Z');
+ remove.day=day;
+ ledger.import([remove],()=>true);
+ assert.equal(ledger.totals()[day],1);
 });
 
 test('future mobile and desktop copies of typing count only once',()=>{
