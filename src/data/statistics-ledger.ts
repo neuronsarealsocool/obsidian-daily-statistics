@@ -1,11 +1,18 @@
 import {type MobileRecord, mobileTime} from './mobile-journal';
-export interface CountSnapshot { hash: string; count: number; time: number; }
-export interface CountTransition {id: string; path: string; from: string; to: string; before: number; after: number; start: number; time: number; day: string; basis: string;}
+import {diffArrays} from 'diff';
+interface WordState { day: string; ids: number[]; earned: number[]; }
+interface Measurement {
+  hash: string; count: number; legacyHash?: string; editorHash?: string;
+  words?: () => {tokens: string[]; template: number};
+}
+export interface CountSnapshot { hash: string; count: number; time: number; words?: WordState; }
+export interface CountTransition {id: string; path: string; from: string; to: string; before: number; after: number; start: number; time: number; day: string; basis: string; delta?: number; editorFrom?: string; editorTo?: string;}
 export interface LedgerState {
   schema: 1;
   additionsFrom?: number;
   syncFromDay?: string;
   netFrom?: number;
+  wordsFromDay?: string;
   base: Record<string, number>;
   manual: Record<string, number>;
   manualAt?: Record<string, number>;
@@ -23,8 +30,51 @@ export function localDay(time: number): string {
   const d = new Date(time), pad = (n: number) => String(n).padStart(2, '0');
   return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
 }
+
+// Unedited notes need a comparison baseline in memory only. Persist positions
+// and token fingerprints for active writing, never the note text.
+const baselines = new WeakMap<CountSnapshot, WordState>();
+function wordId(token: string) {
+  let h = 2166136261;
+  for (let i = 0; i < token.length; i++) h = Math.imul(h ^ token.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+function trackWords(value: Measurement, day: string, prior?: WordState, oldCount = 0) {
+  const {tokens, template} = value.words!();
+  const ids = tokens.map(wordId);
+  const owned = new Set(prior?.day === day ? prior.earned : []);
+  const earned: number[] = [];
+  // A single save can contain several independent insertions and deletions.
+  // Limit the diff cost for a wholesale document replacement.
+  const parts = prior && diffArrays(prior.ids, ids, {maxEditLength: 1000});
+  if (parts) {
+    let before = 0, after = 0, replaced = 0;
+    for (const part of parts) {
+      if (part.removed) {
+        replaced = part.count;
+        before += part.count;
+        continue;
+      }
+      for (let i = 0; i < part.count; i++) {
+        // Backspacing through part of an old word is not a new word.
+        const credit = part.added
+          ? i >= replaced || owned.has(before - replaced + i)
+          : owned.has(before + i);
+        if (after + i >= template && credit) earned.push(after + i);
+      }
+      after += part.count;
+      if (!part.added) before += part.count;
+      replaced = 0;
+    }
+  } else {
+    const start = Math.max(template, Math.min(ids.length, oldCount - owned.size));
+    for (let i = start; i < ids.length; i++) earned.push(i);
+  }
+  return {words: {day, ids, earned}, delta: earned.length - owned.size};
+}
+
 export class StatisticsLedger {
-  constructor(public state: LedgerState, private measure: (text: string) => {hash: string; count: number; legacyHash?: string}) {}
+  constructor(public state: LedgerState, private measure: (text: string) => Measurement) {}
   static create(base: Record<string, number>): LedgerState {return {schema: 1, base: {...base}, manual: {}, snapshots: {}, observations: [], mobile: {}};}
   restoreMissingDays(history: Record<string, number>): void {
     const totals = this.totals();
@@ -43,32 +93,84 @@ export class StatisticsLedger {
     if (snapshot?.hash === value.legacyHash) {
       snapshot.hash = value.hash;
       snapshot.count = value.count;
+      delete snapshot.words;
+      baselines.delete(snapshot);
     }
     for (const t of [...this.state.observations, ...Object.values(this.state.mobile)]) {
       if (t.path !== path || t.day < (this.state.syncFromDay ?? '')) continue;
-      if (t.from === value.legacyHash) { t.from = value.hash; t.before = value.count; }
-      if (t.to === value.legacyHash) { t.to = value.hash; t.after = value.count; }
+      if (t.from === value.legacyHash) { t.from = value.hash; t.before = value.count; delete t.delta; }
+      if (t.to === value.legacyHash) { t.to = value.hash; t.after = value.count; delete t.delta; }
     }
     return value;
   }
   observe(path: string, text: string, time: number, basis: string, legacy?: number): void {
     const current = this.measureVersion(path, text), old = this.state.snapshots[path];
+    const day = localDay(time);
+    if (old && !baselines.has(old) && current.words) {
+      // A generated counter can refresh before the initial scan. Reconcile
+      // pre-upgrade events even if the snapshot fingerprint already changed.
+      const upgrade = localDay(old.time) === this.state.wordsFromDay && old.count === current.count &&
+        this.state.observations.some(t => t.day === this.state.wordsFromDay && t.path === path && t.delta === undefined);
+      if (upgrade || (!old.words && (old.hash === current.hash || old.hash === current.editorHash))) {
+        this.seedWords(path, old, current);
+      }
+      if (old.words) baselines.set(old, old.words);
+    }
     if (old?.hash === current.hash) return;
+    const prior = old && (old.words ?? baselines.get(old));
+    const snapshot: CountSnapshot = {hash: current.hash, count: current.count, time};
     if (old || legacy !== undefined) {
       const before = old?.count ?? legacy!;
+      const tracked = current.words && day >= (this.state.wordsFromDay ?? '')
+        ? trackWords(current, day, prior, before) : undefined;
+      if (tracked) {
+        snapshot.words = tracked.words;
+        baselines.set(snapshot, tracked.words);
+      }
       this.state.observations.push({id: 'desktop-' + Date.now() + '-' + Math.random().toString(36).slice(2), path,
         from: old?.hash ?? '', to: current.hash, before, after: current.count, start: old?.time ?? 0,
-        time, day: localDay(time), basis});
+        time, day, basis, delta: tracked?.delta});
     }
-    this.state.snapshots[path] = {hash: current.hash, count: current.count, time};
+    if (!snapshot.words && current.words) baselines.set(snapshot, trackWords(current, day, undefined, current.count).words);
+    this.state.snapshots[path] = snapshot;
+  }
+  private seedWords(path: string, snapshot: CountSnapshot, current: Measurement) {
+    const day = localDay(snapshot.time);
+    const events = day === this.state.wordsFromDay
+      ? this.state.observations.filter(t => t.day === day && t.path === path) : [];
+    const created = events.length > 0 && events[0].before === 0;
+    const tracked = trackWords(current, day, undefined, events[0]?.before ?? current.count);
+    if (!events.length) {
+      baselines.set(snapshot, tracked.words);
+      return;
+    }
+    // On upgrade a newly generated note may already have been counted in
+    // stages. Only correct a confirmed template with no manual override.
+    if (created && tracked.delta < current.count && !(day in this.state.manual)) {
+      for (const event of events) event.delta = 0;
+      events[events.length - 1].delta = tracked.delta;
+    }
+    snapshot.words = tracked.words;
   }
   import(records: MobileRecord[], include: (path: string) => boolean): void {
+    const versions = new Map<string, {hash: string; words: WordState}>();
     for (const r of records) {
       if (r.kind !== 'edit' || !include(r.path)) continue;
       if (this.state.mobile[r.id] && r.day < (this.state.syncFromDay ?? '')) continue;
       const before = this.measureVersion(r.path, r.previousContent!), after = this.measureVersion(r.path, r.content);
+      let delta: number | undefined;
+      if (before.words && after.words && r.day >= (this.state.wordsFromDay ?? '')) {
+        const previous = versions.get(r.path);
+        const prior = previous?.hash === before.hash ? previous.words
+          : trackWords(before, r.day, undefined, before.count).words;
+        const tracked = trackWords(after, r.day, prior, before.count);
+        versions.set(r.path, {hash: after.hash, words: tracked.words});
+        delta = tracked.delta;
+      }
       this.state.mobile[r.id] = {id: r.id, path: r.path, from: before.hash, to: after.hash,
-        before: before.count, after: after.count, start: 0, time: mobileTime(r), day: r.day, basis: 'android-' + r.basis};
+        before: before.count, after: after.count, start: 0, time: mobileTime(r), day: r.day, basis: 'android-' + r.basis, delta,
+        editorFrom: delta === undefined ? undefined : before.editorHash,
+        editorTo: delta === undefined ? undefined : after.editorHash};
     }
   }
   private unmatchedMobile() {
@@ -91,13 +193,14 @@ export class StatisticsLedger {
         // allow that lag for exact content chains, starting on the upgrade day.
         const lag = m.time - last.time;
         const maxLag = netDay && m.day >= netDay ? 60_000 : 5000;
-        if (last.to !== m.to || lag < -5000 || lag > maxLag) continue;
-        let hash = m.to;
+        // The editor uses LF even when the phone saves CRLF.
+        if ((last.to !== m.to && last.to !== m.editorTo) || lag < -5000 || lag > maxLag) continue;
+        let hash = last.to;
         for (let i = end; i >= 0; i--) {
           const t = events[i];
-          if (t.day !== m.day || t.basis !== 'desktop-observed' || t.to !== hash) break;
+          if (t.day !== m.day || (t.basis !== 'desktop-observed' && t.delta === undefined) || t.to !== hash) break;
           hash = t.from;
-          if (hash === m.from || (!hash && !t.before && m.from === fingerprint(''))) return false;
+          if (hash === m.from || hash === m.editorFrom || (!hash && !t.before && m.from === fingerprint(''))) return false;
         }
       }
       return true;
@@ -121,7 +224,8 @@ export class StatisticsLedger {
       const target = forward ? additions : contributions;
       target.set(key, (target.get(key) ?? 0) + (forward ? Math.max(0, delta) : delta));
     };
-    for (const t of mobile) add(t, t.after - t.before);
+    const change = (t: CountTransition) => t.delta ?? (t.after - t.before);
+    for (const t of mobile) add(t, change(t));
     for (const t of this.state.observations) {
       // Replace even a partially delivered phone chain's overlapping desktop estimate.
       // Immutable event IDs make late, duplicate and out-of-order imports repeatable.
@@ -129,13 +233,13 @@ export class StatisticsLedger {
         .sort((a, b) => a.time - b.time || a.id.localeCompare(b.id));
       const used = new Set<string>(); let matched = 0, from = t.from, count = t.before;
       for (const m of candidates) if (!used.has(m.id) && (from ? m.from === from : m.before === count)) {
-        used.add(m.id); matched += m.after - m.before; from = m.to; count = m.after; if (from === t.to) break;
+        used.add(m.id); matched += change(m); from = m.to; count = m.after; if (from === t.to) break;
       }
       let to = t.to;
       for (const m of [...candidates].reverse()) if (!used.has(m.id) && m.to === to) {
-        used.add(m.id); matched += m.after - m.before; to = m.from; if (to === t.from) break;
+        used.add(m.id); matched += change(m); to = m.from; if (to === t.from) break;
       }
-      add(t, t.after - t.before - matched);
+      add(t, change(t) - matched);
     }
     const result = {...this.state.base};
     for (const [key, delta] of contributions) {const day = key.split('\u0000')[0]; result[day] = (result[day] ?? 0) + Math.max(0, delta);}

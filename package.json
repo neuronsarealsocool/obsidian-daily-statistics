@@ -1,6 +1,6 @@
 {
   "name": "obsidian-daily-statistics",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "description": "Daily Statistics",
   "main": "main.js",
   "scripts": {
@@ -46,6 +46,7 @@
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",
     "dayjs": "^1.11.12",
+    "diff": "9.0.0",
     "vue-i18n": "^9.13.1"
   }
 }

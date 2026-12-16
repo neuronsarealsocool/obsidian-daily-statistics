@@ -333,6 +333,8 @@ export default class DailyStatisticsPlugin extends Plugin {
 
   private getTemplateFolders(): string[] {
     const folders = new Set<string>(["templates", "template"]);
+    const core = (this.app as any).internalPlugins?.plugins?.templates?.instance?.options?.folder;
+    if (core && this.normalizePath(core)) folders.add(this.normalizePath(core));
     const templaterSettings = (this.app as unknown as {
       plugins?: { plugins?: Record<string, { settings?: { templates_folder?: string } }> };
     }).plugins?.plugins?.["templater-obsidian"]?.settings;

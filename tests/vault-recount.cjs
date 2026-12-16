@@ -18,7 +18,7 @@ function setup() {
       if (name === './Settting') return { DailyStatisticsSettings: class {} };
       if (name === './mobile-journal' || name === './statistics-ledger') {
         const dependency = {}; const source = ts.transpileModule(fs.readFileSync('src/data/'+name.slice(2)+'.ts','utf8'), {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
-        vm.runInNewContext(source,{exports:dependency,console,Date:TestDate,Map,Set,require:()=>({})}); return dependency;
+        vm.runInNewContext(source,{exports:dependency,console,Date:TestDate,Map,Set,require:n=>n==='diff'?require(n):({mobileTime:r=>r.modifiedAt})}); return dependency;
       }
       throw new Error(`Unexpected dependency: ${name}`);
     },
@@ -51,6 +51,99 @@ function setup() {
   manager.saveStatisticsData = async () => { saves++; };
   return { manager, notes, backupFiles, setDate: (value) => { date = value; }, saves: () => saves };
 }
+
+test('word dates survive mixed edits, restart and midnight', async () => {
+  const {manager,setDate} = setup();
+  manager.plugin.loadData = async () => ({});
+  await manager.loadStatisticsData();
+  await manager.recountVault();
+  const edit = text => manager.updateWordCount(text, 'existing.md');
+  await edit('one fresh two new');
+  assert.equal(manager.currentWordCount,2);
+  await edit('one fresh tw new');
+  assert.equal(manager.currentWordCount,2);
+  await edit('fresh tw new');
+  assert.equal(manager.currentWordCount,2);
+  const saved = JSON.stringify(manager.data);
+  assert.ok(!saved.includes('fresh'));
+  manager.plugin.loadData = async () => JSON.parse(saved);
+  await manager.loadStatisticsData();
+  await edit('fresh new');
+  assert.equal(manager.currentWordCount,2);
+  await edit('fresh');
+  assert.equal(manager.currentWordCount,1);
+  setDate('2026-11-24');
+  await edit('today fresh');
+  await edit('today');
+  assert.equal(manager.currentWordCount,1);
+  assert.equal(manager.data.dayCounts['2026-11-23'],1);
+  await edit('');
+  assert.equal(manager.currentWordCount,0);
+});
+
+test('a rendered template is free even when the first save includes writing', async () => {
+  const {manager,notes} = setup();
+  notes.set('Templates/base.md','---\ntags: sample\n---\n# Meeting {{date}}\n## Agenda');
+  manager.plugin.loadData = async () => ({});
+  await manager.loadStatisticsData();
+  await manager.recountVault();
+  const header = '# Meeting 2026-11-23\n## Agenda';
+  notes.set('first.md',header);
+  await manager.recountVault();
+  assert.equal(manager.currentWordCount,0);
+  notes.set('second.md',header+'\nnew words');
+  await manager.recountVault();
+  assert.equal(manager.currentWordCount,2);
+  await manager.updateWordCount('new words','second.md');
+  assert.equal(manager.currentWordCount,2);
+  await manager.updateWordCount('plain text','plain.md');
+  assert.equal(manager.currentWordCount,4);
+});
+
+test('staged daily headers, live counters and phone copies do not earn words', async () => {
+  const {manager} = setup();
+  manager.plugin.loadData = async () => ({});
+  await manager.loadStatisticsData();
+  await manager.recountVault();
+  const header = '23-11-2026\n\n#thino/multi\n\n- [ ] first task\n- [ ] second task\n\n---\n\n'+
+    'Original post:\n\nExample.md\n\n---\n\n';
+  const template = header+'Total number of words in this note: 42\n\n---\n\n<todaystotalwordcount>\n\n---\n';
+  const edit = text => manager.updateWordCount(text,'daily.md');
+  await edit(header+'<wordcount>\n\n---\n\n---');
+  assert.equal(manager.currentWordCount,0);
+  await edit(template);
+  assert.equal(manager.currentWordCount,0);
+  await edit(template.replace('42','43')+'hello');
+  assert.equal(manager.currentWordCount,1);
+  await edit(template.replace('42','44')+'hello world');
+  assert.equal(manager.currentWordCount,2);
+  const ledger = manager.ledger();
+  const last = ledger.state.observations.at(-1);
+  ledger.import([{kind:'edit',id:'copy',path:'daily.md',basis:'file-mtime',day:last.day,
+    modifiedAt:last.time+10000,previousContent:'',
+    content:(template.replace('42','44')+'hello world').replace(/\n/g,'\r\n')}],()=>true);
+  assert.equal(ledger.totals()[last.day],2);
+});
+
+test('a counter refresh during upgrade does not strand template credits', async () => {
+  const {manager,notes} = setup();
+  manager.plugin.loadData = async () => ({});
+  notes.set('Templates/base.md','Generated {{date}}');
+  await manager.loadStatisticsData();
+  const ledger = manager.ledger();
+  const start = ledger.state.netFrom;
+  ledger.observe('new.md','Generated 2026-11-23',start,'file-mtime-estimate',0);
+  ledger.observe('new.md','Generated 2026-11-23 my words',start,'desktop-observed');
+  for (const t of ledger.state.observations) delete t.delta;
+  const saved = JSON.parse(JSON.stringify(manager.data));
+  delete saved.offlineLedger.snapshots['new.md'].words;
+  manager.plugin.loadData = async () => saved;
+  await manager.loadStatisticsData();
+  await manager.updateWordCount('Generated 2026-11-24 my words','new.md');
+  assert.equal(manager.currentWordCount,2);
+  await manager.updateWordCount('Generated 2026-11-24 my','new.md');
+  assert.equal(manager.currentWordCount,1);
+});
 
 test('loading an existing empty ledger preserves all legacy calendar history', async () => {
   const {manager} = setup();
