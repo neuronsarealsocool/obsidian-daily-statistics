@@ -125,6 +125,55 @@ test('staged daily headers, live counters and phone copies do not earn words', a
   assert.equal(ledger.totals()[last.day],2);
 });
 
+test('one mobile save of 72 desktop words only counts once despite a refreshed note counter', async () => {
+  const {manager} = setup();
+  manager.plugin.loadData = async () => ({});
+  await manager.loadStatisticsData();
+  const ledger = manager.ledger(), state = ledger.state;
+  const path = 'draft.md', start = state.netFrom;
+  const draft = (counter, words) => 'Total number of words in this note: '+counter+'\n\nbase'+' word'.repeat(words);
+  ledger.observe(path,draft(10,0),start,'baseline');
+  ledger.observe(path,draft(11,1),start+1000,'desktop-observed');
+  ledger.observe(path,draft(11,72),start+94000,'desktop-observed');
+  const day = state.observations.at(-1).day;
+  const sync = {kind:'edit',id:'phone',basis:'file-mtime',path,day,modifiedAt:start+97000,
+    previousContent:draft(10,0),content:draft(82,72).replace(/\n/g,'\r\n')};
+  ledger.import([sync],()=>true);
+  assert.equal(ledger.totals()[day],72);
+  // Reproduce a 1.2.8 installation which already counted both copies.
+  delete state.counterHashes;
+  delete state.counterSyncFromDay;
+  assert.equal(ledger.totals()[day],144);
+  const saved = JSON.parse(JSON.stringify(manager.data));
+  manager.plugin.loadData = async () => saved;
+  await manager.loadStatisticsData();
+  const upgraded = manager.ledger();
+  upgraded.import([sync],()=>true);
+  upgraded.observe(path,draft(11,72),start+99000,'desktop-observed');
+  assert.equal(upgraded.totals()[day],72);
+  upgraded.observe(path,draft(83,73),start+101000,'desktop-observed');
+  upgraded.import([sync],()=>true);
+  assert.equal(upgraded.totals()[day],73);
+  const restarted = JSON.parse(JSON.stringify(manager.data));
+  manager.plugin.loadData = async () => restarted;
+  await manager.loadStatisticsData();
+  assert.equal(manager.ledger().totals()[day],73);
+});
+
+test('equal-sized edits with different prose are not counter refreshes', async () => {
+  const {manager} = setup();
+  manager.plugin.loadData = async () => ({});
+  await manager.loadStatisticsData();
+  const ledger = manager.ledger(), start = ledger.state.netFrom;
+  const path = 'draft.md', base = 'Total number of words in this note: 3\n\nbase';
+  ledger.observe(path,base,start,'baseline');
+  ledger.observe(path,base+' two words',start+1000,'desktop-observed');
+  const day = ledger.state.observations[0].day;
+  ledger.import([{kind:'edit',id:'phone',basis:'file-mtime',path,day,modifiedAt:start+12000,
+    previousContent:base,content:base.replace('3','5')+' other words'}],()=>true);
+  assert.equal(ledger.totals()[day],4);
+});
+
 test('a counter refresh during upgrade does not strand template credits', async () => {
   const {manager,notes} = setup();
   manager.plugin.loadData = async () => ({});

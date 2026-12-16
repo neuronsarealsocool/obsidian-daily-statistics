@@ -2,7 +2,7 @@ import {type MobileRecord, mobileTime} from './mobile-journal';
 import {diffArrays} from 'diff';
 interface WordState { day: string; ids: number[]; earned: number[]; }
 interface Measurement {
-  hash: string; count: number; legacyHash?: string; editorHash?: string;
+  hash: string; count: number; legacyHash?: string; editorHash?: string; counterHash?: string;
   words?: () => {tokens: string[]; template: number};
 }
 export interface CountSnapshot { hash: string; count: number; time: number; words?: WordState; }
@@ -13,6 +13,8 @@ export interface LedgerState {
   syncFromDay?: string;
   netFrom?: number;
   wordsFromDay?: string;
+  counterSyncFromDay?: string;
+  counterHashes?: Record<string, string>;
   base: Record<string, number>;
   manual: Record<string, number>;
   manualAt?: Record<string, number>;
@@ -86,6 +88,13 @@ export class StatisticsLedger {
   }
   private measureVersion(path: string, text: string) {
     const value = this.measure(text);
+    // Retain the equivalence after the editor advances to another version.
+    // Older observations have only raw fingerprints, not the original text.
+    if (value.counterHash) {
+      const hashes = this.state.counterHashes ??= {};
+      hashes[value.hash] = value.counterHash;
+      if (value.editorHash) hashes[value.editorHash] = value.counterHash;
+    }
     if (!value.legacyHash) return value;
     // Rebase only exact known versions that included a generated report.
     // A new tokenizer must not itself look like an edit or rewrite old days.
@@ -187,6 +196,10 @@ export class StatisticsLedger {
     return Object.values(this.state.mobile).filter(m => {
       const events = byPath.get(m.path);
       if (!events || m.basis !== 'android-file-mtime') return true;
+      const hashes = this.state.counterSyncFromDay && m.day >= this.state.counterSyncFromDay
+        ? this.state.counterHashes : undefined;
+      const sameVersion = (a: string, b: string) => a === b ||
+        (hashes?.[a] !== undefined && hashes[a] === hashes[b]);
       for (let end = events.length - 1; end >= 0; end--) {
         const last = events[end];
         // Phone file times can lag the editor by more than one scan. Only
@@ -194,13 +207,13 @@ export class StatisticsLedger {
         const lag = m.time - last.time;
         const maxLag = netDay && m.day >= netDay ? 60_000 : 5000;
         // The editor uses LF even when the phone saves CRLF.
-        if ((last.to !== m.to && last.to !== m.editorTo) || lag < -5000 || lag > maxLag) continue;
+        if (lag < -5000 || lag > maxLag || (!sameVersion(last.to, m.to) && last.to !== m.editorTo)) continue;
         let hash = last.to;
         for (let i = end; i >= 0; i--) {
           const t = events[i];
           if (t.day !== m.day || (t.basis !== 'desktop-observed' && t.delta === undefined) || t.to !== hash) break;
           hash = t.from;
-          if (hash === m.from || hash === m.editorFrom || (!hash && !t.before && m.from === fingerprint(''))) return false;
+          if (sameVersion(hash, m.from) || hash === m.editorFrom || (!hash && !t.before && m.from === fingerprint(''))) return false;
         }
       }
       return true;

@@ -153,7 +153,11 @@ export class DailyStatisticsDataManager {
     const original = this.stripIgnoredNoteText(this.plugin.stripDailyTotalWordCountText(text));
     const clean = this.stripActivityTables(original);
     const tokens = this.plugin.settings.statisticsWord ? this.wordTokens(clean) : undefined;
+    // The live note counter can refresh between an editor event and a phone
+    // save. Keep the original text for measuring words and tracking edits.
+    const synced = clean.replace(/^([ \t]*Total number of words in this note:[ \t]*)\d+(?=[ \t]*\r?$)/gm, '$1#');
     return {hash: fingerprint(clean), count: tokens?.length ?? clean.length,
+      counterHash: synced === clean ? undefined : fingerprint(synced.replace(/\r\n/g, '\n')),
       editorHash: clean.includes('\r\n') ? fingerprint(clean.replace(/\r\n/g, '\n')) : undefined,
       words: tokens && (() => ({tokens, template: this.wordTokens(this.templatePrefix(clean)).length})),
       legacyHash: clean === original ? undefined : fingerprint(original)};
@@ -249,8 +253,10 @@ export class DailyStatisticsDataManager {
     this.data.offlineLedger.wordsFromDay ??= today;
     await this.refreshTemplates();
     // Do not recalculate closed days or invalidate a manual correction made today.
-    this.data.offlineLedger.syncFromDay ??= today in this.data.offlineLedger.manual
+    const firstUnadjustedDay = today in this.data.offlineLedger.manual
       ? dayjs().add(1, 'day').format("YYYY-MM-DD") : today;
+    this.data.offlineLedger.syncFromDay ??= firstUnadjustedDay;
+    this.data.offlineLedger.counterSyncFromDay ??= firstUnadjustedDay;
     this.mobileReader = new MobileJournalReader(this.app.vault.adapter);
     this.today = this.data.countingDate || this.data.vaultRecountDate ||
       dayjs().format("YYYY-MM-DD");
