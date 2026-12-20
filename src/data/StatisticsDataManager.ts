@@ -251,6 +251,7 @@ export class DailyStatisticsDataManager {
     this.data.offlineLedger.netFrom ??= Date.now();
     const today = dayjs().format("YYYY-MM-DD");
     this.data.offlineLedger.wordsFromDay ??= today;
+    this.data.offlineLedger.ampersandsFromDay ??= today;
     await this.refreshTemplates();
     // Do not recalculate closed days or invalidate a manual correction made today.
     const firstUnadjustedDay = today in this.data.offlineLedger.manual
@@ -441,6 +442,7 @@ export class DailyStatisticsDataManager {
     const pattern = new RegExp(
       [
         `(?:[0-9]+(?:(?:,|\\.)[0-9]+)*|[\\-${spaceDelimitedChars}])+`,
+        /(?<!\S)&(?!\S)/.source,
         nonSpaceDelimitedWords,
         nonSpaceDelimitedWordsOther,
       ].join("|"),

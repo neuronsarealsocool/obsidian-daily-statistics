@@ -13,6 +13,7 @@ export interface LedgerState {
   syncFromDay?: string;
   netFrom?: number;
   wordsFromDay?: string;
+  ampersandsFromDay?: string;
   counterSyncFromDay?: string;
   counterHashes?: Record<string, string>;
   base: Record<string, number>;
@@ -116,6 +117,19 @@ export class StatisticsLedger {
     const current = this.measureVersion(path, text), old = this.state.snapshots[path];
     const day = localDay(time);
     if (old && !baselines.has(old) && current.words) {
+      // An unchanged pre-upgrade note can now have extra tokens. Shift the
+      // existing credits without treating its ampersands as new writing.
+      if (old.hash === current.hash && old.count < current.count) {
+        const {tokens} = current.words();
+        const positions = tokens.flatMap((token, i) => token === '&' ? [] : [i]);
+        if (positions.length === old.count) {
+          if (old.words) {
+            old.words.earned = old.words.earned.map(i => positions[i]);
+            old.words.ids = tokens.map(wordId);
+          }
+          old.count = current.count;
+        }
+      }
       // A generated counter can refresh before the initial scan. Reconcile
       // pre-upgrade events even if the snapshot fingerprint already changed.
       const upgrade = localDay(old.time) === this.state.wordsFromDay && old.count === current.count &&
@@ -165,7 +179,8 @@ export class StatisticsLedger {
     const versions = new Map<string, {hash: string; words: WordState}>();
     for (const r of records) {
       if (r.kind !== 'edit' || !include(r.path)) continue;
-      if (this.state.mobile[r.id] && r.day < (this.state.syncFromDay ?? '')) continue;
+      // Keep already imported days on the tokenizer that recorded them.
+      if (this.state.mobile[r.id] && r.day < (this.state.ampersandsFromDay ?? this.state.syncFromDay ?? '')) continue;
       const before = this.measureVersion(r.path, r.previousContent!), after = this.measureVersion(r.path, r.content);
       let delta: number | undefined;
       if (before.words && after.words && r.day >= (this.state.wordsFromDay ?? '')) {

@@ -52,6 +52,72 @@ function setup() {
   return { manager, notes, backupFiles, setDate: (value) => { date = value; }, saves: () => saves };
 }
 
+test('only a whitespace-delimited ampersand adds a word', () => {
+  const {manager} = setup();
+  for (const [text, expected] of [
+    ['&',1], ['A & B',3], ['& A &',3], ['A\t&\nB',3], ['& &',2],
+    ['A&B',2], ['AT&T',2], ['A& B',2], ['A &B',2], ['&&',0], ['&amp;',1],
+    ['plain text',2], ["don't re-enter 1,234.50",3], ['...',0], ['',0],
+  ]) assert.equal(manager.getWordCount(text),expected,text);
+  manager.plugin.settings.statisticsWord = false;
+  assert.equal(manager.getWordCount('A & B'),5);
+});
+
+test('a standalone ampersand is credited once across editor, phone and recount', async () => {
+  const {manager,notes} = setup();
+  manager.plugin.loadData = async () => ({});
+  notes.set('existing.md','A B');
+  await manager.loadStatisticsData();
+  await manager.recountVault();
+  notes.set('existing.md','A & B');
+  await manager.updateWordCount('A & B','existing.md');
+  assert.equal(manager.currentWordCount,1);
+  const ledger = manager.ledger();
+  const edit = ledger.state.observations.at(-1);
+  ledger.import([{kind:'edit',id:'copy',path:'existing.md',basis:'file-mtime',day:edit.day,
+    modifiedAt:edit.time+1000,previousContent:'A B',content:'A & B'}],()=>true);
+  await manager.recountVault();
+  assert.equal(manager.currentWordCount,1);
+  await manager.updateWordCount('A B','existing.md');
+  assert.equal(manager.currentWordCount,0);
+});
+
+test('upgrading does not credit old ampersands or shift which words were written today', async () => {
+  const {manager,notes} = setup();
+  manager.plugin.loadData = async () => ({});
+  const tokenize = manager.wordTokens.bind(manager);
+  manager.wordTokens = text => tokenize(text).filter(token => token !== '&');
+  notes.set('existing.md','A & B');
+  await manager.loadStatisticsData();
+  await manager.recountVault();
+  notes.set('existing.md','A & B today');
+  await manager.updateWordCount('A & B today','existing.md');
+  const saved = JSON.parse(JSON.stringify(manager.data));
+  delete saved.offlineLedger.ampersandsFromDay;
+  manager.plugin.loadData = async () => saved;
+  manager.wordTokens = tokenize;
+  await manager.loadStatisticsData();
+  await manager.recountVault();
+  assert.equal(manager.currentWordCount,1);
+  await manager.updateWordCount('A & B today more','existing.md');
+  assert.equal(manager.currentWordCount,2);
+  await manager.updateWordCount('A & B more','existing.md');
+  assert.equal(manager.currentWordCount,1);
+});
+
+test('reimporting a pre-upgrade phone record does not increase historical totals', async () => {
+  const {manager} = setup();
+  manager.plugin.loadData = async () => ({});
+  await manager.loadStatisticsData();
+  const ledger = manager.ledger();
+  const day = '2026-11-22';
+  ledger.state.syncFromDay = day;
+  ledger.state.mobile.old = {id:'old',day,path:'phone.md',before:0,after:2,delta:2};
+  ledger.import([{kind:'edit',id:'old',path:'phone.md',basis:'file-mtime',day,
+    modifiedAt:ledger.state.netFrom-86400000,previousContent:'',content:'A & B'}],()=>true);
+  assert.equal(ledger.totals()[day],2);
+});
+
 test('word dates survive mixed edits, restart and midnight', async () => {
   const {manager,setDate} = setup();
   manager.plugin.loadData = async () => ({});
